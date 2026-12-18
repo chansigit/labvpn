@@ -8,7 +8,7 @@
 
 需要 x86_64 Linux、Python 3.8+、OpenSSH 客户端、OpenConnect（需支持 `--no-external-auth` 和 `--script-tun`）。提供的程序是静态链接的 x86_64 Linux 版本。使用前先结束旧版 labvpn 会话。
 
-在 Linux 终端运行下面的命令。下载并验证发布包后安装到自己的主目录，不需要 sudo。
+在 Linux 终端运行下面的命令。下载并验证发布包后安装到自己的主目录，不需要 sudo 或 Docker。升级后可用 `labvpn --version` 确认版本。
 
 ```bash
 (
@@ -16,7 +16,7 @@
   d=$(mktemp -d)
   trap 'rm -rf "$d"' EXIT
   cd "$d"
-  url=https://github.com/chansigit/labvpn/releases/download/v2.0.0
+  url=https://github.com/chansigit/labvpn/releases/download/v2.0.1
   curl -fsSLO "$url/labvpn-linux-x86_64.tar.gz"
   curl -fsSLO "$url/SHA256SUMS"
   sha256sum -c SHA256SUMS
@@ -25,7 +25,7 @@
 )
 ```
 
-程序位于 `~/.local/opt/labvpn-v2`，入口是 `~/.local/bin/labvpn`。如果命令未找到，请执行 `export PATH="$HOME/.local/bin:$PATH"`，并检查当前环境能运行 `openconnect --version`。安装器会备份原有的 `~/.ssh/config`，在末尾加入带标记的配置块，并在写入前用 `ssh -G` 检查语法。已有的同名无关文件不会被覆盖。旧版目录保留。
+程序位于 `~/.local/opt/labvpn-v2`，入口是 `~/.local/bin/labvpn`。如果命令未找到，请执行 `export PATH="$HOME/.local/bin:$PATH"`，并检查当前环境能运行 `openconnect --version`。安装器会备份原有的 `~/.ssh/config`，在末尾加入带标记的配置块，并在写入前用 `ssh -G` 检查语法。已有的同名无关文件不会被覆盖。从 v2.0.0 升级时会原地替换程序和管理块。
 
 ## 使用
 
@@ -52,9 +52,9 @@ ssh alice@192.0.2.10
 
 ## 隔离与测试
 
-[OpenConnect](https://www.infradead.org/openconnect/nonroot.html) 将隧道交给改过的 [ocproxy](https://github.com/cernekee/ocproxy)。它只在权限为 0700 的用户专属目录创建 Unix 套接字，不开 TCP 监听端口。连接两端都用 Linux SO_PEERCRED 检查 UID。OpenSSH 用 ProxyUseFdpass 接收已连接的文件描述符。保护边界是 Linux UID，不能隔离同一账号下的其他进程或系统管理员。
+[OpenConnect](https://www.infradead.org/openconnect/nonroot.html) 将隧道交给改过的 [ocproxy](https://github.com/cernekee/ocproxy)。它只在权限为 0700 的用户专属目录创建 Unix 套接字，不开 TCP 监听端口。连接两端都用 Linux SO_PEERCRED 检查 UID。每个通过 VPN 的 SSH 连接会运行一个静态编译的 `labvpn-ssh` 进程，双向转发标准输入和输出。检查连接和转发流量都不需要在当前窗口启动 Python。管理块不设置 `ProxyUseFdpass`，保留已有代理的传输方式。请勿为所有主机统一启用 `ProxyUseFdpass yes`。保护边界是 Linux UID，不能隔离同一账号下的其他进程或系统管理员。
 
-测试使用无外网的临时容器，真实运行 OpenSSH、tmux 和私有助手，模拟 VPN 端点和成功连接的响应。未使用实际 Stanford 凭据。构建脚本会校验下载的 ocproxy 1.60 源码。第三方许可见 [NOTICES.txt](NOTICES.txt)。
+Dockerfile 仅供开发者构建和测试。测试使用无外网的临时容器，真实运行 OpenSSH、tmux 和私有助手，模拟 VPN 端点和成功连接的响应，检查取消连接、DNS 超时后资源回收及多窗口路由。未使用实际 Stanford 凭据。构建脚本会校验下载的 ocproxy 1.60 源码。第三方许可见 [NOTICES.txt](NOTICES.txt)。
 
 ```bash
 docker build --platform linux/amd64 -t labvpn-build:local .

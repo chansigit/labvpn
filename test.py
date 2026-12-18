@@ -35,7 +35,7 @@ def wait_for(predicate):
 
 
 def uses_vpn(host):
-    return 'labvpn _fd ' in run('ssh', '-G', '-T', host)
+    return 'labvpn-ssh connect ' in run('ssh', '-G', '-T', host)
 
 
 # The test double owns the other end of the datagram socket, in place of a VPN gateway.
@@ -67,6 +67,11 @@ finally:
 """)
 fake.chmod(0o755)
 original = 'Host testalias\n    HostName 192.0.2.20\n    Port 2222\n    User alice\n'
+original += """Host custom
+    ProxyCommand /bin/echo custom
+Host jump
+    ProxyJump bastion.example.org
+"""
 run('mkdir','-m','700',str(config.parent))
 config.write_text(original)
 os.chown(config,uid,user.pw_gid)
@@ -74,6 +79,7 @@ config.chmod(0o600)
 run('python3','/work/install.py')
 run('python3','/work/install.py')
 assert config.read_text().count('BEGIN labvpn') == 1
+assert run('labvpn', '--version').strip() == 'labvpn 2.0.1'
 assert not uses_vpn('testalias')
 run('tmux','new-session','-d','-s','check','-n','vpn','labvpn up; sleep 3')
 try:
@@ -82,7 +88,18 @@ try:
     assert len(Path('/proc/net/tcp').read_text().strip().splitlines())==1
     print('PASS: normal user, private Unix socket, no TCP listener')
     assert uses_vpn('testalias') and uses_vpn('host.example.org')
-    for host in ('localhost','127.0.0.1','login.sherlock.stanford.edu','sh04-ln08','sh04-01n01'):
+    for host in ('shared-gpu.stanford.edu','shiny-lab.example.net','shop-lnxy','shab-xxnyy'):
+        assert uses_vpn(host),host
+    assert 'proxyjump bastion.example.org' in run('ssh','-G','-T','jump')
+    custom = run('ssh','-G','-T','custom')
+    assert 'proxycommand /bin/echo custom' in custom and 'proxyusefdpass no' in custom
+    run('ln','-s','/bin/false',str(home/'.local/bin/python3'))
+    try:
+        assert uses_vpn('lab.example.org')
+    finally:
+        (home/'.local/bin/python3').unlink()
+    print('PASS: existing ProxyCommand and ProxyJump, exact host matching, unusable venv Python')
+    for host in ('::1','sherlock','localhost','sh04-04n05', '127.0.0.1','login.sherlock.stanford.edu','sh04-ln08','sh04-01n01'):
         assert not uses_vpn(host),host
     print('PASS: native ssh activated only while up, local and cluster paths unchanged')
     probe='import socket; s=socket.socket(socket.AF_UNIX); s.connect("'+str(sock)+'"); print(s.recv(1))'
@@ -106,7 +123,7 @@ try:
     print('PASS: Ctrl-C returns ssh to original routing')
 finally:
     run('tmux','kill-server',check=False)
-# Simulate a successful CONNECT, then ensure OpenSSH itself owns the connection.
+# Simulate a successful CONNECT, then check the SSH banner through the relay.
 # Run the simulated helper as the same unprivileged user as ssh.
 probe = r'''
 import fcntl, os, socket, struct, subprocess as sp
@@ -133,10 +150,14 @@ with open(base+'lock','a') as lock, socket.socket(socket.AF_UNIX) as listener:
     finally:
         proc.terminate()
         proc.wait()
+        lock.close()
+        assert 'labvpn-ssh connect' not in sp.check_output(['ssh','-T','-G','lab.example.org'],text=True)
         os.unlink(base+'ssh.sock')
 '''
 run(sys.executable,'-c',probe)
 print('PASS: SSH client writes its banner through the negotiated socket')
 run('python3',str(home/'.local/opt/labvpn-v2/install.py'),'--remove')
 assert config.read_text()==original
-print('PASS: idempotent install, config restored')
+print('PASS: stale socket ignored, idempotent install, config restored')
+from test_proxy import test_proxy
+test_proxy()

@@ -14,9 +14,9 @@ BIN = HOME / ".local/bin/labvpn"
 BEGIN = "# BEGIN labvpn managed block\n"
 END = "# END labvpn managed block\n"
 # Append so that explicit ProxyCommand / ProxyJump settings retain precedence.
-BLOCK = BEGIN + """Match host *,!localhost,!localhost.localdomain,!127.*,!::1,!sherlock,!*.sherlock.stanford.edu,!sh*-ln*,!sh*-*n* exec "test -S /tmp/labvpn-%i/ssh.sock && python3 -I ~/.local/opt/labvpn-v2/labvpn _active"
-    ProxyCommand python3 -I ~/.local/opt/labvpn-v2/labvpn _fd '%h' '%p'
-    ProxyUseFdpass yes
+# Exclude single quotes before expanding %h inside single-quoted shell arguments.
+BLOCK = BEGIN + """Match host "*,!*'*,!localhost,!localhost.localdomain,!127.*,!::1,!sherlock,!sherlock.stanford.edu,!*.sherlock.stanford.edu" exec "test -S /tmp/labvpn-%i/ssh.sock && ~/.local/opt/labvpn-v2/labvpn-ssh active '%h'"
+    ProxyCommand ~/.local/opt/labvpn-v2/labvpn-ssh connect '%h' '%p'
     ControlPath none
     ForwardAgent no
 """ + END
@@ -28,9 +28,6 @@ def replace(path, data, mode):
         f.write(data)
         os.fchmod(f.fileno(), mode)
     try:
-        if path == CONFIG:
-            subprocess.run(["ssh", "-T", "-F", str(stage), "-G", "example.invalid"],
-                           check=True, stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
         os.replace(stage, path)
     finally:
         if stage.exists():
@@ -52,21 +49,30 @@ def install(remove):
     if not remove:
         if (BIN.is_symlink() and BIN.resolve() != DEST / "labvpn") or (BIN.exists() and not BIN.is_symlink()):
             sys.exit("An unrelated ~/.local/bin/labvpn already exists. No change made.")
+        if data and not data.endswith("\n"):
+            data += "\n"
+        data += BLOCK
+    # Validate the new configuration before replacing any v2.0.0 helpers.
+    if old != data.encode():
+        SSH.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=SSH) as stage:
+            stage.write(data.encode())
+            stage.flush()
+            subprocess.run(["ssh", "-T", "-F", stage.name, "-G", "example.invalid"],
+                           check=True, stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    if not remove:
+        names = ["labvpn-ssh", "labvpn-unix", "labvpn", "install.py", "NOTICES.txt", "README.md"]
+        files = {name: Path(__file__).resolve().with_name(name).read_bytes() for name in names}
         DEST.mkdir(parents=True, mode=0o700, exist_ok=True)
         if DEST.stat().st_uid != os.getuid():
             sys.exit("Unexpected owner for installation directory.")
         DEST.chmod(0o700)
-        for name in ["labvpn", "labvpn-unix", "install.py", "NOTICES.txt", "README.md"]:
-            content = Path(__file__).resolve().with_name(name).read_bytes()
+        for name, content in files.items():
             replace(DEST / name, content, 0o700 if name.startswith("labvpn") else 0o600)
         BIN.parent.mkdir(parents=True, exist_ok=True)
         if not BIN.is_symlink():
             BIN.symlink_to(DEST / "labvpn")
-        if data and not data.endswith("\n"):
-            data += "\n"
-        data += BLOCK
     if old != data.encode():
-        SSH.mkdir(mode=0o700, exist_ok=True)
         if CONFIG.exists():
             with tempfile.NamedTemporaryFile(prefix="config.before-labvpn-", dir=SSH, delete=False) as f:
                 f.write(old)
@@ -77,7 +83,7 @@ def install(remove):
             BIN.unlink()
         print("SSH integration removed. Installed files retained in", DEST)
     else:
-        print("Installed. Run labvpn up, then use ssh in another window on the same node.")
+        print("Installed labvpn 2.0.1. Run labvpn up, then use ssh in another window on the same node.")
         if str(BIN.parent) not in os.getenv("PATH", "").split(":"):
             print('Add to your shell: export PATH="$HOME/.local/bin:$PATH"')
 

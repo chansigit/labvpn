@@ -9,7 +9,66 @@
  #include <sys/time.h>
  #include <sys/uio.h>
  
-@@ -452,17 +454,19 @@
+@@ -302,10 +304,11 @@
+ 		return;
+ 	}
+ 	err = tcp_write(s->tpcb, s->sockbuf, len, TCP_WRITE_FLAG_COPY);
+-	if (err == ERR_MEM)
+-		die("%s: out of memory\n", __func__);
+-	else if (err != ERR_OK)
++	if (err != ERR_OK) {
+ 		warn("tcp_write returned %d\n", (int)err);
++		ocp_sock_del(s);
++		return;
++	}
+ 
+ 	tcp_output(s->tpcb);
+ 	event_add(s->ev, NULL);
+@@ -335,8 +338,11 @@
+ 	int offset;
+ 	ssize_t wlen;
+ 
+-	if (!s)
+-		return ERR_ABRT;
++	if (!s) {
++		if (p)
++			pbuf_free(p);
++		return ERR_OK;
++	}
+ 
+ 	if (!p) {
+ 		ocp_sock_del(s);
+@@ -360,6 +366,12 @@
+ 		offset = 0;
+ 
+ 		if (wlen < 0) {
++			if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
++				return ERR_WOULDBLOCK;
++			pbuf_free(first);
++			tcp_arg(tpcb, NULL);
++			tcp_abort(tpcb);
++			s->tpcb = NULL;
+ 			ocp_sock_del(s);
+ 			return ERR_ABRT;
+ 		}
+@@ -380,7 +392,7 @@
+  * SOCKS protocol
+  **********************************************************************/
+ 
+-static void socks_reply(struct ocp_sock *s, int rep)
++static int socks_reply(struct ocp_sock *s, int rep)
+ {
+ 	struct socks_reply rsp;
+ 
+@@ -398,6 +410,7 @@
+ 
+ 	if (rep != 0)
+ 		ocp_sock_del(s);
++	return rep;
+ }
+ 
+ static void socks_cmd_cb(evutil_socket_t fd, short what, void *ctx)
+@@ -452,17 +465,19 @@
  			start_connection(s, &ip);
  			return;
  		} else if (req->atyp == SOCKS_ATYP_DOMAIN) {
@@ -38,7 +97,52 @@
  			start_resolution(s, (char *)name);
  			return;
  		} else {
-@@ -609,6 +613,10 @@
+@@ -503,8 +518,10 @@
+ {
+ 	struct ocp_sock *s = arg;
+ 
+-	if (s->conn_type == CONN_TYPE_SOCKS)
+-		socks_reply(s, SOCKS_OK);
++	/* A cancelled SSH can close the socket before the SYN-ACK arrives.
++	 * A failed reply has already closed the PCB and recycled s. */
++	if (s->conn_type == CONN_TYPE_SOCKS && socks_reply(s, SOCKS_OK))
++		return ERR_OK;
+ 
+ 	s->state = STATE_DATA;
+ 	event_add(s->ev, NULL);
+@@ -522,8 +539,10 @@
+ 	s->state = STATE_CONNECTING;
+ 
+ 	tpcb = tcp_new();
+-	if (!tpcb)
+-		die("%s: out of memory\n", __func__);
++	if (!tpcb) {
++		socks_reply(s, SOCKS_CONNREFUSED);
++		return;
++	}
+ 	tcp_nagle_disable(tpcb);
+ 	tcp_arg(tpcb, s);
+ 	tcp_recv(tpcb, NULL);
+@@ -538,7 +557,7 @@
+ 
+ 	err = tcp_connect(tpcb, ipaddr, s->rport, connect_cb);
+ 	if (err != ERR_OK)
+-		warn("%s: tcp_connect() returned %d\n", __func__, (int)err);
++		socks_reply(s, SOCKS_CONNREFUSED);
+ }
+ 
+ static void finish_resolution(const char *hostname, ip_addr_t *ipaddr, void *arg)
+@@ -560,7 +579,8 @@
+ 		return;
+ 	}
+ 
+-	/* DNS resolution failed */
++	/* The last DNS callback has run. Do not defer deletion again. */
++	s->state = STATE_SOCKS_CMD;
+ 	if (s->conn_type == CONN_TYPE_SOCKS)
+ 		socks_reply(s, SOCKS_HOST_UNREACHABLE);
+ 	else
+@@ -609,6 +629,10 @@
  
  static void start_resolution(struct ocp_sock *s, const char *hostname)
  {
@@ -49,7 +153,7 @@
  	s->state = STATE_DNS;
  
  	/*
-@@ -627,6 +635,13 @@
+@@ -627,11 +651,19 @@
  			struct sockaddr *address, int socklen, void *ctx)
  {
  	struct ocp_sock *lsock = ctx, *s;
@@ -63,7 +167,13 @@
  
  	s = ocp_sock_new(fd, lsock->conn_type == CONN_TYPE_REDIR ?
  			 local_data_cb : socks_cmd_cb, 0);
-@@ -800,36 +815,28 @@
+ 	if (!s) {
+ 		warn("too many connections\n");
++		close(fd);
+ 		return;
+ 	}
+ 
+@@ -800,36 +832,28 @@
  static void bind_all_listeners(void)
  {
  	struct ocp_sock *s;

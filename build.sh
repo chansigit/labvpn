@@ -14,3 +14,5 @@ sh autogen.sh
 make -j3 ocproxy
 strip ocproxy
 install -m 755 ocproxy "$root/labvpn-unix"
+cc -std=c11 -Wall -Wextra -Werror -Os -s -static -pthread "$root/ssh-client.c" -o labvpn-ssh
+install -m 755 labvpn-ssh "$root/labvpn-ssh"

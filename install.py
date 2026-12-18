@@ -18,8 +18,9 @@ BIN = HOME / ".local/bin/labvpn"
 BEGIN = "# BEGIN labvpn managed block\n"
 END = "# END labvpn managed block\n"
 # Append so that explicit ProxyCommand / ProxyJump settings retain precedence.
+# Render the UID here: older OpenSSH clients reject %i in Match exec.
 # Exclude single quotes before expanding %h inside single-quoted shell arguments.
-BLOCK = BEGIN + """Match host "*,!*'*,!localhost,!localhost.localdomain,!127.*,!::1,!sherlock,!sherlock.stanford.edu,!*.sherlock.stanford.edu" exec "test -S /tmp/labvpn-%i/ssh.sock && ~/.local/opt/labvpn-v2/labvpn-ssh active '%h'"
+BLOCK = BEGIN + f"""Match host "*,!*'*,!localhost,!localhost.localdomain,!127.*,!::1,!sherlock,!sherlock.stanford.edu,!*.sherlock.stanford.edu" exec "test -S /tmp/labvpn-{os.getuid()}/ssh.sock && ~/.local/opt/labvpn-v2/labvpn-ssh active '%h'"
     ProxyCommand ~/.local/opt/labvpn-v2/labvpn-ssh connect '%h' '%p'
     ControlPath none
     ForwardAgent no

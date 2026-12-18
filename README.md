@@ -6,7 +6,7 @@
 
 适用于 **x86_64 Linux**。需要 Python 3.8+、curl、OpenSSH 客户端，以及支持 `--no-external-auth` 和 `--script-tun` 的 OpenConnect。
 
-首次安装和从 v2.0.x 升级都运行下面这条命令。如果旧版正在运行，先在 VPN 窗口按 Ctrl+C 停止。
+首次安装、从 v2.0.x 升级，或旧版安装时遇到 `percent_expand: unknown key %i`，都可以运行下面这条命令。如果旧版正在运行，先在 VPN 窗口按 Ctrl+C 停止。
 
 ```bash
 curl -fsSL https://github.com/chansigit/labvpn/releases/latest/download/get.py | python3 -I
@@ -57,6 +57,7 @@ labvpn update
 
 ## 连接范围和排查
 
+- **安装时报 `percent_expand: unknown key %i`？** v2.1.1 起由安装器直接写入当前账号的数字 UID，兼容 OpenSSH 7.4 和 7.5。重新运行上方安装命令即可。已安装 v2.1.0 的用户也可以运行 `labvpn update`。
 - **哪些连接走 VPN？** 就绪后，当前账号在同一节点新开的外部 OpenSSH 连接默认走 VPN，包括使用 SSH 的 Git、scp 和 rsync。localhost、IPv4 回环、`::1`、`sherlock`、Sherlock 域名和常见的集群节点名默认直连。SSH 需要能访问同一份节点本地 `/tmp`。
 - **怎么确认路由？** 执行 `ssh -G your-host | grep -E '^(hostname|proxycommand|proxyjump|controlpath) '`，查找 `labvpn-ssh connect`。已有的 ProxyCommand、ProxyJump 或控制连接可能优先。请勿全局启用 `ProxyUseFdpass yes`。仅本次直连可用 `ssh -o ProxyCommand=none -S none your-host`。
 - **为什么显示已启动却连不上？** `labvpn status` 只检查本地代理。目标需有 IPv4 地址或能通过 VPN DNS 解析出 IPv4，建议使用完整域名。实际访问取决于网关路由和实验室权限。

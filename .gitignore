@@ -3,3 +3,4 @@ ocproxy_1.60.orig.tar.gz
 *.tar.gz
 __pycache__/
 /labvpn-ssh
+/dist/

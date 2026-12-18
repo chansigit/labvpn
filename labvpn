@@ -51,7 +51,7 @@ def start():
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            sys.exit("Already running on this node. Use ssh in another window.")
+            sys.exit("labvpn is running or being updated on this node.")
         if SOCK.is_socket():
             SOCK.unlink()
         # The patched helper interprets -D as dynamic mode. It has no TCP listener.
@@ -72,8 +72,11 @@ def start():
 
 def main(args):
     if args == ["--version"]:
-        print("labvpn 2.0.1")
+        print("labvpn", HELPER.with_name("VERSION").read_text().strip())
         return 0
+    if args in (["update"], ["update", "--check"]):
+        option = "--check" if len(args) == 2 else "--update"
+        os.execv(sys.executable, [sys.executable, "-I", str(HELPER.with_name("get.py")), option])
     private_dir()
     if args == ["up"]:
         return start()
@@ -81,7 +84,7 @@ def main(args):
         ready = active()
         print(socket.gethostname(), "private socket active" if ready else "not active")
         return int(not ready)
-    sys.exit("Usage: labvpn up | labvpn status. Once ready use native ssh [user@]host.")
+    sys.exit("Usage: labvpn up | status | update [--check] | --version")
 
 
 if __name__ == "__main__":

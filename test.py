@@ -79,7 +79,7 @@ config.chmod(0o600)
 run('python3','/work/install.py')
 run('python3','/work/install.py')
 assert config.read_text().count('BEGIN labvpn') == 1
-assert run('labvpn', '--version').strip() == 'labvpn 2.0.1'
+assert run('labvpn', '--version').strip() == 'labvpn ' + Path('VERSION').read_text().strip()
 assert not uses_vpn('testalias')
 run('tmux','new-session','-d','-s','check','-n','vpn','labvpn up; sleep 3')
 try:
@@ -161,3 +161,5 @@ assert config.read_text()==original
 print('PASS: stale socket ignored, idempotent install, config restored')
 from test_proxy import test_proxy
 test_proxy()
+sp.run([sys.executable, '-Bu', '/work/test_update.py'], user=uid, group=user.pw_gid,
+       extra_groups=[], env=env, cwd=home, check=True, timeout=60)

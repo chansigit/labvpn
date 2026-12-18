@@ -1,37 +1,32 @@
 # labvpn
 
-在一个 tmux 窗口运行 `labvpn up`，同一台 Linux 主机上、同一账号的其他窗口就能用原生 `ssh` 连接获准访问的目标。启动时无需指定目标 IP。使用 Stanford 的分流 VPN 配置。
-
-这是独立的用户空间工具，未获 Stanford 官方认证。仅在网络管理员和集群规则允许时使用。请勿把交互式登录节点用作常驻服务。参考 [Stanford 的 Linux 认证流程](https://uit.stanford.edu/service/vpn/linux_builtin) 和 [Sherlock 的服务任务说明](https://www.sherlock.stanford.edu/docs/advanced-topics/service-jobs/)。
+在一个 tmux 窗口运行 `labvpn up`，同一台 Linux 主机上、同一账号的其他窗口就能用原生 `ssh` 连接实验室机器。启动时无需指定目标 IP，也不需要 sudo 或 Docker。
 
 ## 安装
 
-需要 x86_64 Linux、Python 3.8+、OpenSSH 客户端、OpenConnect（需支持 `--no-external-auth` 和 `--script-tun`）。提供的程序是静态链接的 x86_64 Linux 版本。使用前先结束旧版 labvpn 会话。
+适用于 **x86_64 Linux**。需要 Python 3.8+、curl、OpenSSH 客户端，以及支持 `--no-external-auth` 和 `--script-tun` 的 OpenConnect。
 
-在 Linux 终端运行下面的命令。下载并验证发布包后安装到自己的主目录，不需要 sudo 或 Docker。升级后可用 `labvpn --version` 确认版本。
+首次安装和从 v2.0.x 升级都运行下面这条命令。如果旧版正在运行，先在 VPN 窗口按 Ctrl+C 停止。
 
 ```bash
-(
-  set -eu
-  d=$(mktemp -d)
-  trap 'rm -rf "$d"' EXIT
-  cd "$d"
-  url=https://github.com/chansigit/labvpn/releases/download/v2.0.1
-  curl -fsSLO "$url/labvpn-linux-x86_64.tar.gz"
-  curl -fsSLO "$url/SHA256SUMS"
-  sha256sum -c SHA256SUMS
-  tar -xzf labvpn-linux-x86_64.tar.gz
-  python3 -I install.py
-)
+curl -fsSL https://github.com/chansigit/labvpn/releases/latest/download/get.py | python3 -I
 ```
 
-程序位于 `~/.local/opt/labvpn-v2`，入口是 `~/.local/bin/labvpn`。如果命令未找到，请执行 `export PATH="$HOME/.local/bin:$PATH"`，并检查当前环境能运行 `openconnect --version`。安装器会备份原有的 `~/.ssh/config`，在末尾加入带标记的配置块，并在写入前用 `ssh -G` 检查语法。已有的同名无关文件不会被覆盖。从 v2.0.0 升级时会原地替换程序和管理块。
+这条命令直接运行 [GitHub 最新正式版](https://github.com/chansigit/labvpn/releases/latest)中的 [get.py](get.py)。安装器会核对发布清单中的 SHA-256，安装到 `~/.local/opt/labvpn-v2`，并创建 `~/.local/bin/labvpn`。如果要修改 `~/.ssh/config`，会先用 `ssh -G` 检查新配置并备份原文件。
 
-## 使用
+运行 `labvpn --version` 确认版本。若提示找不到命令，请执行 `export PATH="$HOME/.local/bin:$PATH"`。
 
-1. 在已激活 OpenConnect 环境的终端进入 `tmux new -As lab`。如果已在 tmux 里，直接在当前窗口运行。
-2. 第一个窗口运行 `labvpn up`。默认用当前 Linux 账号作为 SUNet ID。如有不同，请用 `SUNET_ID=yourid labvpn up`。按提示输入密码、完成 Duo，等待 `Ready: native ssh`。
-3. 按 Ctrl+B，松手后按 C，新建窗口。使用正常的 SSH 语法，下面的用户名和域名均为示例。
+## 两个窗口开始使用
+
+**窗口 1**　进入 tmux，激活能运行 `openconnect --version` 的环境，然后启动 VPN。
+
+```bash
+labvpn up
+```
+
+默认使用 Linux 用户名作为 SUNet ID。若两者不同，运行 `SUNET_ID=yourid labvpn up`。按终端提示输入密码并完成 Duo。看到 `Ready: native ssh` 后保留这个窗口。按 Ctrl+C 可停止 VPN。
+
+**窗口 2**　按 Ctrl+B，松手后按 C 新建窗口。确认两个窗口的 `hostname` 相同，使用你自己的账号和目标地址。
 
 ```bash
 ssh alice@lab-a.example.org
@@ -39,25 +34,52 @@ ssh -p 2222 bob@lab-b.example.org
 ssh alice@192.0.2.10
 ```
 
-仍需核对实验室的 SSH 主机指纹，并使用自己的 SSH 凭据。VPN 登录和目标机器登录彼此独立。每个窗口里的 `hostname` 必须相同，且能访问同一份节点本地 /tmp。允许同一用户的不同 tmux 会话共享。
+VPN 登录和实验室机器的 SSH 登录彼此独立。仍需核对目标机器的主机指纹，并使用自己的 SSH 凭据。
+
+## 更新
+
+从 v2.1.0 起，升级只需一条命令。
+
+```bash
+labvpn update
+```
+
+命令会检查 GitHub 最新正式版。有新版时，它会自动下载对应版本、校验 SHA-256 并安装。已是最新版就退出，不会重复安装或降级。仅在手动运行更新命令时检查，日常使用 SSH 不触发检查。
+
+| 命令 | 用途 |
+| --- | --- |
+| `labvpn update --check` | 只检查版本，不下载安装包，VPN 运行时也能用 |
+| `labvpn update` | 检查并安装新版 |
+| `labvpn --version` | 显示已安装的版本 |
+| `labvpn status` | 检查本节点的进程锁和私有套接字 |
+
+如果 VPN 正在运行，安装器会拒绝替换本节点的程序。请先结束依赖 VPN 的工作，在 VPN 窗口按 Ctrl+C，再运行 `labvpn update`。如果多个节点共享主目录，请先在各节点停止 labvpn，只在一处升级。升级后手动运行 `labvpn up`。
 
 ## 连接范围和排查
 
-- VPN 就绪时，配置会作用于该节点该账号新发起的外部 OpenSSH 连接，包括使用 SSH 的 Git、scp 和 rsync。默认排除 localhost、IPv4 回环、::1、sherlock、Sherlock 域名及常见的集群节点名。它不更改机器的默认路由、系统 DNS 或其他账号的 SSH 配置。
-- 已有的 SSH 控制连接或优先配置的 ProxyCommand、ProxyJump 等可能影响结果。使用 `ssh -G your-host | grep -E '^(hostname|proxycommand|proxyjump|proxyusefdpass|controlpath) '` 查看实际配置。需要本次直连时可使用 `ssh -o ProxyCommand=none -S none your-host`。
-- `labvpn status` 检查本节点的进程锁和私有套接字，不保证某台机器可达。只支持 IPv4 和通过 VPN DNS 解析出 IPv4 的域名，建议用完整域名。实际访问受网关路由和实验室的权限控制。
-- 首次成功后，OpenConnect 对可恢复的网络中断尝试重连最多一小时。会话失效后请重新运行 `labvpn up`。工具不保存密码或认证 Cookie，不会自行发送新的 Duo 验证。已断开的 SSH 需要重新连接。
-- 在第一个窗口按 Ctrl+C 停止。停止后新的 SSH 恢复原有配置。此工具不提供断网保护，未启动或尚未就绪时 SSH 仍可按原有方式直连。
-- 撤销 SSH 集成时，先停止 VPN，然后运行 `python3 -I ~/.local/opt/labvpn-v2/install.py --remove`。该操作保留备份和程序目录，只移除管理的配置块和命令软链接。
+- **哪些连接走 VPN？** 就绪后，当前账号在同一节点新开的外部 OpenSSH 连接默认走 VPN，包括使用 SSH 的 Git、scp 和 rsync。localhost、IPv4 回环、`::1`、`sherlock`、Sherlock 域名和常见的集群节点名默认直连。SSH 需要能访问同一份节点本地 `/tmp`。
+- **怎么确认路由？** 执行 `ssh -G your-host | grep -E '^(hostname|proxycommand|proxyjump|controlpath) '`，查找 `labvpn-ssh connect`。已有的 ProxyCommand、ProxyJump 或控制连接可能优先。请勿全局启用 `ProxyUseFdpass yes`。仅本次直连可用 `ssh -o ProxyCommand=none -S none your-host`。
+- **为什么显示已启动却连不上？** `labvpn status` 只检查本地代理。目标需有 IPv4 地址或能通过 VPN DNS 解析出 IPv4，建议使用完整域名。实际访问取决于网关路由和实验室权限。
+- **断线后怎么办？** OpenConnect 会对可恢复的网络中断尝试重连最多一小时。会话失效后重新运行 `labvpn up`。工具不保存密码或认证 Cookie，不会自行发起新的 Duo 验证。中断的 SSH 连接需要重新建立。
+- **如何撤销 SSH 集成？** 先停止 VPN，再运行 `python3 -I ~/.local/opt/labvpn-v2/install.py --remove`。此命令移除管理的配置块和命令软链接，保留备份及程序目录。
 
-## 隔离与测试
+## 使用边界
 
-[OpenConnect](https://www.infradead.org/openconnect/nonroot.html) 将隧道交给改过的 [ocproxy](https://github.com/cernekee/ocproxy)。它只在权限为 0700 的用户专属目录创建 Unix 套接字，不开 TCP 监听端口。连接两端都用 Linux SO_PEERCRED 检查 UID。每个通过 VPN 的 SSH 连接会运行一个静态编译的 `labvpn-ssh` 进程，双向转发标准输入和输出。检查连接和转发流量都不需要在当前窗口启动 Python。管理块不设置 `ProxyUseFdpass`，保留已有代理的传输方式。请勿为所有主机统一启用 `ProxyUseFdpass yes`。保护边界是 Linux UID，不能隔离同一账号下的其他进程或系统管理员。
+labvpn 使用 Stanford 分流 VPN 配置，不修改系统默认路由、DNS 或其他账号的 SSH 配置。**未启动、尚未就绪或停止后，新的 SSH 连接仍可能直连。** 程序不提供断网保护。
 
-Dockerfile 仅供开发者构建和测试。测试使用无外网的临时容器，真实运行 OpenSSH、tmux 和私有助手，模拟 VPN 端点和成功连接的响应，检查取消连接、DNS 超时后资源回收及多窗口路由。未使用实际 Stanford 凭据。构建脚本会校验下载的 ocproxy 1.60 源码。第三方许可见 [NOTICES.txt](NOTICES.txt)。
+[OpenConnect](https://www.infradead.org/openconnect/nonroot.html) 将隧道交给修改过的 [ocproxy](https://github.com/cernekee/ocproxy)。它在权限为 0700 的用户专属目录创建 Unix 套接字，不开 TCP 监听端口。两端通过 Linux SO_PEERCRED 检查 UID，不能隔离同一账号下的其他进程或系统管理员。每条经 VPN 的 SSH 连接由一个静态编译的 `labvpn-ssh` 进程转发，工作窗口无需启动 Python。
+
+这是独立工具，未获 Stanford 官方认证。请仅在网络管理员与集群规则允许时使用，避免把交互式登录节点用作常驻服务。参考 [Stanford 的 Linux 认证流程](https://uit.stanford.edu/service/vpn/linux_builtin) 和 [Sherlock 的服务任务说明](https://www.sherlock.stanford.edu/docs/advanced-topics/service-jobs/)。
+
+## 开发和发布
+
+Dockerfile 仅供开发者构建和测试。构建时校验 ocproxy 1.60 源码。测试在断网容器中运行 OpenSSH、tmux 和私有助手，模拟 VPN 端点及 GitHub 下载，覆盖多窗口路由、UID 隔离、取消连接、DNS 超时和更新失败。第三方许可见 [NOTICES.txt](NOTICES.txt)。
 
 ```bash
 docker build --platform linux/amd64 -t labvpn-build:local .
 docker run --platform linux/amd64 --rm -v "$PWD:/work" -w /work labvpn-build:local sh build.sh
-docker run --platform linux/amd64 --rm --network none -v "$PWD:/work:ro" -w /work labvpn-build:local python3 -u test.py
+docker run --platform linux/amd64 --rm --network none -v "$PWD:/work:ro" -w /work labvpn-build:local python3 -Bu test.py
+python3 package.py dist
 ```
+
+维护者在 `VERSION` 中设置版本号，按 `vX.Y.Z` 创建 GitHub Release。把 `dist` 中的 `get.py`、`latest.json`、`labvpn-linux-x86_64.tar.gz` 和 `SHA256SUMS` 一起上传后再设为最新正式版。更新器读取 `latest.json`，按版本标签下载并核对安装包。清单和程序都来自同一 GitHub 仓库，校验依赖对该发布来源的信任。

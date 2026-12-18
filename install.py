@@ -41,7 +41,7 @@ def install(remove):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            sys.exit("labvpn is busy. Stop labvpn up with Ctrl+C or wait for the current installation.")
+            sys.exit("labvpn is busy. Run labvpn down (Ctrl+C for older versions) or wait for the installation.")
         apply_install(remove)
 
 

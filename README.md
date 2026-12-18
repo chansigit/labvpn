@@ -1,12 +1,12 @@
 # labvpn
 
-在一个 tmux 窗口运行 `labvpn up`，同一台 Linux 主机上、同一账号的其他窗口就能用原生 `ssh` 连接实验室机器。启动时无需指定目标 IP，也不需要 sudo 或 Docker。
+运行 `labvpn up`，完成登录后就能在当前终端或同一节点的其他 tmux 窗口使用原生 `ssh`。无需预先指定目标 IP，也不需要 sudo 或 Docker。
 
 ## 安装
 
-适用于 **x86_64 Linux**。需要 Python 3.8+、curl、OpenSSH 客户端，以及支持 `--no-external-auth` 和 `--script-tun` 的 OpenConnect。
+适用于 **x86_64 Linux**。需要 Python 3.8+、curl、OpenSSH 客户端，以及支持 `--authenticate`、`--cookie-on-stdin`、`--no-external-auth` 和 `--script-tun` 的 OpenConnect。
 
-首次安装、从 v2.0.x 升级，或旧版安装时遇到 `percent_expand: unknown key %i`，都可以运行下面这条命令。如果旧版正在运行，先在 VPN 窗口按 Ctrl+C 停止。
+首次安装、从 v2.0.x 升级，或旧版安装时遇到 `percent_expand: unknown key %i`，都可以运行下面这条命令。如果 VPN 正在运行，先用 `labvpn down` 停止。v2.1.x 及更早的版本请在 VPN 窗口按 Ctrl+C。
 
 ```bash
 curl -fsSL https://github.com/chansigit/labvpn/releases/latest/download/get.py | python3 -I
@@ -16,25 +16,52 @@ curl -fsSL https://github.com/chansigit/labvpn/releases/latest/download/get.py |
 
 运行 `labvpn --version` 确认版本。若提示找不到命令，请执行 `export PATH="$HOME/.local/bin:$PATH"`。
 
-## 两个窗口开始使用
+## 开始使用
 
-**窗口 1**　进入 tmux，激活能运行 `openconnect --version` 的环境，然后启动 VPN。
+在分配到的 Linux 节点上，激活能运行 `openconnect --version` 的环境，然后执行以下命令。
 
 ```bash
 labvpn up
 ```
 
-默认使用 Linux 用户名作为 SUNet ID。若两者不同，运行 `SUNET_ID=yourid labvpn up`。按终端提示输入密码并完成 Duo。看到 `Ready: native ssh` 后保留这个窗口。按 Ctrl+C 可停止 VPN。
-
-**窗口 2**　按 Ctrl+B，松手后按 C 新建窗口。确认两个窗口的 `hostname` 相同，使用你自己的账号和目标地址。
+默认使用 Linux 用户名作为 SUNet ID。若两者不同，运行 `SUNET_ID=yourid labvpn up`。密码和 Duo 仍在当前终端交互验证。**看到绿色 `READY` 后，命令行会自动返回。** 不用添加 `&`，也无需专门留一个 tmux 窗口。
 
 ```bash
+labvpn status
 ssh alice@lab-a.example.org
 ssh -p 2222 bob@lab-b.example.org
-ssh alice@192.0.2.10
 ```
 
-VPN 登录和实验室机器的 SSH 登录彼此独立。仍需核对目标机器的主机指纹，并使用自己的 SSH 凭据。
+换成你自己的账号和主机名。其他窗口需使用相同的 Linux 账号、节点和节点本地 `/tmp`。VPN 登录和实验室机器的 SSH 登录彼此独立，仍需核对目标机器的主机指纹并使用自己的 SSH 凭据。
+
+工作结束后运行 `labvpn down`。停止 VPN 会中断通过它建立的连接。后台进程仍受当前作业和节点策略约束，Slurm 作业结束后可能被清理。
+
+| 命令 | 用途 |
+| --- | --- |
+| `labvpn up` | 在终端登录，SSH 代理就绪后在后台运行 |
+| `labvpn up --foreground` | 保留前台连接及 OpenConnect 输出，便于排查问题 |
+| `labvpn status` | 查看当前节点的 SSH 代理状态 |
+| `labvpn down` | 停止本节点上自己的连接，也可用于前台模式 |
+
+绿色 `READY` 表示本地代理就绪，黄色 `CONNECTING` 或 `BUSY` 表示正在连接或更新，红色 `OFFLINE` 表示已停止。只有就绪时 `labvpn status` 返回退出码 0。重定向、管道、`TERM=dumb` 或设置了 `NO_COLOR` 时不输出颜色。
+
+### 终端提示
+
+针对 Stanford 的 `Password:` 和 `Response:` 隐藏输入提示，labvpn 保留 Duo 的可选项，并将输入提示统一为以下两行。提示不含颜色，不等待换行。
+
+```text
+Please Input SUNET ID Password:
+Choose MFA Response:
+```
+
+使用终端触发器时，请启用即时匹配。可分别使用以下正则表达式，允许行尾空格。
+
+```regex
+^Please Input SUNET ID Password:[ \t]*$
+^Choose MFA Response:[ \t]*$
+```
+
+仅凭提示文字无法确认输入接收方。建议只在自己启动的登录流程中使用密码管理器，填入前确认，不要把密码写进触发器或脚本。Duo 仍由本人确认。OpenConnect 直接读取输入。默认模式用 `--authenticate` 完成登录，并通过匿名管道将会话 Cookie 传给后台 OpenConnect，不写入文件、命令行或环境变量。
 
 ## 更新
 
@@ -51,9 +78,8 @@ labvpn update
 | `labvpn update --check` | 只检查版本，不下载安装包，VPN 运行时也能用 |
 | `labvpn update` | 检查并安装新版 |
 | `labvpn --version` | 显示已安装的版本 |
-| `labvpn status` | 检查本节点的进程锁和私有套接字 |
 
-如果 VPN 正在运行，安装器会拒绝替换本节点的程序。请先结束依赖 VPN 的工作，在 VPN 窗口按 Ctrl+C，再运行 `labvpn update`。如果多个节点共享主目录，请先在各节点停止 labvpn，只在一处升级。升级后手动运行 `labvpn up`。
+如果 VPN 正在运行，安装器会拒绝替换本节点的程序。请先结束依赖 VPN 的工作，用 `labvpn down` 停止连接，再运行 `labvpn update`。v2.1.x 及更早版本请先在原窗口按 Ctrl+C。如果多个节点共享主目录，请先在各节点停止 labvpn，只在一处升级。升级后手动运行 `labvpn up`。如果后台启动失败，可运行 `labvpn up --foreground` 查看连接过程。
 
 ## 连接范围和排查
 
@@ -74,7 +100,7 @@ labvpn 使用 Stanford 分流 VPN 配置，不修改系统默认路由、DNS 或
 
 ## 开发和发布
 
-Dockerfile 仅供开发者构建和测试。构建时校验 ocproxy 1.60 源码。测试在断网容器中运行 OpenSSH、tmux 和私有助手，模拟 VPN 端点及 GitHub 下载，覆盖多窗口路由、UID 隔离、取消连接、DNS 超时和更新失败。第三方许可见 [NOTICES.txt](NOTICES.txt)。
+Dockerfile 仅供开发者构建和测试。构建时校验 ocproxy 1.60 源码。测试在断网容器中运行 OpenSSH、tmux 和私有助手，模拟 VPN 端点及 GitHub 下载，覆盖登录提示、后台启动与停止、多窗口路由、UID 隔离、取消连接、DNS 超时和更新失败。第三方许可见 [NOTICES.txt](NOTICES.txt)。
 
 ```bash
 docker build --platform linux/amd64 -t labvpn-build:local .

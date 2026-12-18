@@ -1,23 +1,29 @@
 #!/usr/bin/env python3
-"""One foreground VPN, shared only by the current Linux UID on this node."""
+"""Share an OpenConnect tunnel only with the current Linux UID on this node."""
 import fcntl
 import os
 import pwd
 import re
+import select
 import shlex
 import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
+import termios
+import time
 from pathlib import Path
 
 UID = os.getuid()
 ROOT = Path("/tmp/labvpn-%d" % UID)
 SOCK = ROOT / "ssh.sock"
 LOCK = ROOT / "lock"
+CONTROL = ROOT / "control.sock"
 HELPER = Path(__file__).resolve().with_name("labvpn-unix")
+GATEWAY = "su-vpn.stanford.edu"
 
 
 def private_dir():
@@ -28,8 +34,8 @@ def private_dir():
         sys.exit("Unsafe runtime directory: " + str(ROOT))
 
 
-def active():
-    if not SOCK.is_socket() or not LOCK.is_file():
+def busy():
+    if not LOCK.is_file():
         return False
     with LOCK.open("rb") as f:
         try:
@@ -39,11 +45,222 @@ def active():
     return False
 
 
-def start():
-    if not os.access(HELPER.with_name("labvpn-ssh"), os.X_OK):
-        sys.exit("Missing labvpn-ssh. Reinstall the release package.")
-    if not os.access(HELPER, os.X_OK) or not shutil.which("openconnect"):
-        sys.exit("Need openconnect in PATH and labvpn-unix alongside labvpn.")
+def show(label, color, detail):
+    if sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.getenv("TERM") != "dumb":
+        label = "\033[1;%dm%s\033[0m" % (color, label)
+    print("labvpn  %s  %s  %s" % (label, socket.gethostname(), detail), flush=True)
+
+
+def status():
+    if not busy():
+        show("OFFLINE", 31, "SSH proxy stopped")
+    elif not SOCK.is_socket():
+        show("BUSY", 33, "Starting or updating")
+    else:
+        show("READY", 32, "SSH proxy active")
+        return 0
+    return 1
+
+
+def down():
+    if not busy():
+        show("OFFLINE", 31, "SSH proxy stopped")
+        return 0
+    # Only the owner can send to this socket. Never signal a PID from a file.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
+        client.settimeout(1)
+        try:
+            client.sendto(b"down", str(CONTROL))
+        except (FileNotFoundError, ConnectionRefusedError):
+            sys.exit("No active control socket. Cancel login with Ctrl+C or wait for the update.")
+    deadline = time.monotonic() + 8
+    while busy():
+        if time.monotonic() >= deadline:
+            sys.exit("Still stopping. Check labvpn status.")
+        time.sleep(.05)
+    show("OFFLINE", 31, "SSH proxy stopped")
+    return 0
+
+
+class Prompts:
+    """Translate just the two interactive labels, including split reads without LF."""
+    labels = {b"Password:": b"Please Input SUNET ID Password:",
+              b"Response:": b"Choose MFA Response:"}
+
+    def __init__(self):
+        self.pending = b""
+        self.at_start = True
+
+    def write(self, data):
+        lines = (self.pending + data).split(b"\n")
+        self.pending = b""
+        for i, line in enumerate(lines):
+            complete = i < len(lines) - 1
+            if self.at_start and not complete and line:
+                key = line.strip()
+                if key in self.labels:
+                    # OpenConnect prints the label just before disabling echo.
+                    # Do not fire a password trigger while input could be echoed.
+                    if os.isatty(0):
+                        for _ in range(50):
+                            if not termios.tcgetattr(0)[3] & termios.ECHO:
+                                line = self.labels[key] + b" "
+                                break
+                            time.sleep(.002)
+                    else:
+                        line = self.labels[key] + b" "
+                elif any(label.startswith(key) for label in self.labels):
+                    self.pending = line
+                    return
+            if complete or line:
+                os.write(2, line + (b"\n" if complete else b""))
+                self.at_start = complete
+
+
+def login_output(command):
+    # Keep stdin on the original TTY. Login prompts are on stderr, while stdout
+    # contains a private session response which must never be sent to the screen.
+    prompts = Prompts()
+    result = bytearray()
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        pipes = [proc.stdout, proc.stderr]
+        while pipes:
+            for pipe in select.select(pipes, [], [])[0]:
+                data = os.read(pipe.fileno(), 16384)
+                if not data:
+                    pipes.remove(pipe)
+                elif pipe is proc.stdout:
+                    result.extend(data)
+                else:
+                    prompts.write(data)
+        if proc.wait():
+            sys.exit("VPN login failed or cancelled.")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    return result
+
+
+def authenticate(command):
+    # OpenConnect owns the terminal for password and MFA. Only its machine-readable
+    # session output goes into a pipe. Never evaluate it as shell code.
+    result = login_output(command + ["--authenticate", GATEWAY])
+    try:
+        values = dict(item.split("=", 1) for item in shlex.split(result.decode()))
+        cookie = values["COOKIE"]
+        url = values["CONNECT_URL"]
+        cert = values["FINGERPRINT"]
+    except (KeyError, ValueError):
+        sys.exit("Unexpected OpenConnect login response. Try labvpn up --foreground.")
+    if (not re.fullmatch(r"https://[A-Za-z0-9.-]+\.stanford\.edu(?::443)?/?", url)
+            or not cert or not cookie or any(c in cookie for c in "\0\r\n")):
+        sys.exit("Invalid OpenConnect login response.")
+    options = ["--non-inter", "--cookie-on-stdin", "--servercert=" + cert]
+    if values.get("RESOLVE"):
+        options.append("--resolve=" + values["RESOLVE"])
+    return options + [url], bytearray(cookie + "\n", "utf-8")
+
+
+def stop_requested(control):
+    # Confirm the sender's UID even if someone has made the socket world-writable.
+    cred = struct.Struct("iII")
+    data, ancillary, _, _ = control.recvmsg(16, socket.CMSG_SPACE(cred.size))
+    return data == b"down" and any(
+        level == socket.SOL_SOCKET and kind == socket.SCM_CREDENTIALS
+        and len(value) == cred.size and cred.unpack(value)[1] == UID
+        for level, kind, value in ancillary
+    )
+
+
+def supervise(cmd, login=None, notify=None):
+    # A private stop channel and a blocking wait avoid PID reuse and idle polling.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as control:
+        control.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        control.bind(str(CONTROL))
+        child = subprocess.Popen(cmd, stdin=subprocess.PIPE if login else None,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+                signal.signal(sig, lambda *_: child.terminate())
+            if login:
+                with child.stdin:
+                    child.stdin.write(login)
+                login.clear()
+            deadline = time.monotonic() + 60
+            prompts = Prompts()
+            ready = False
+            while child.poll() is None:
+                if not ready and SOCK.is_socket():
+                    ready = True
+                    if notify is not None:
+                        os.write(notify, b"1")
+                        os.close(notify)
+                if notify is not None and not ready and time.monotonic() >= deadline:
+                    return 1
+                events, _, _ = select.select([control, child.stdout], [], [], None if ready else .1)
+                if control in events and stop_requested(control):
+                    return 0
+                if child.stdout in events:
+                    data = os.read(child.stdout.fileno(), 16384)
+                    if not data:
+                        break
+                    if notify is None:
+                        prompts.write(data)
+            return child.wait()
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+
+
+def cleanup():
+    for path in (SOCK, CONTROL):
+        if path.is_socket():
+            path.unlink()
+
+
+def background(cmd, login):
+    # The forked supervisor keeps the same open flock description. The shell gets
+    # control back only after the VPN helper has created its private SSH listener.
+    reader, writer = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(reader)
+        try:
+            os.setsid()
+            os.chdir("/")
+            with open(os.devnull, "r+b", buffering=0) as devnull:
+                for fd in (0, 1, 2):
+                    os.dup2(devnull.fileno(), fd)
+            supervise(cmd, login, writer)
+        finally:
+            cleanup()
+            os._exit(0)
+    os.close(writer)
+    try:
+        if os.read(reader, 1) != b"1":
+            os.waitpid(pid, 0)
+            sys.exit("VPN did not become ready. Run labvpn up --foreground for details.")
+    except KeyboardInterrupt:
+        os.kill(pid, signal.SIGTERM)
+        os.waitpid(pid, 0)
+        raise
+    finally:
+        os.close(reader)
+    show("READY", 32, "SSH proxy active in background  (labvpn down)")
+    return 0
+
+
+def start(foreground):
+    binary = shutil.which("openconnect")
+    if not binary or not all(os.access(p, os.X_OK) for p in (HELPER, HELPER.with_name("labvpn-ssh"))):
+        sys.exit("Need openconnect in PATH and both labvpn helpers installed.")
     user = os.getenv("SUNET_ID") or pwd.getpwuid(UID).pw_name
     if not re.fullmatch(r"[a-zA-Z0-9._-]+", user):
         sys.exit("Invalid SUNET_ID")
@@ -52,22 +269,23 @@ def start():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             sys.exit("labvpn is running or being updated on this node.")
-        if SOCK.is_socket():
-            SOCK.unlink()
-        # The patched helper interprets -D as dynamic mode. It has no TCP listener.
-        cmd = ["openconnect", "--protocol=anyconnect", "--useragent=AnyConnect",
-               "--no-external-auth", "--authgroup=Stanford", "--user=" + user,
-               "--reconnect-timeout=3600", "--script-tun",
-               "--script=" + shlex.quote(str(HELPER)) + " -D 1", "su-vpn.stanford.edu"]
-        print("Node:", socket.gethostname(), "  SUNet:", user, "  Ctrl-C to stop.", flush=True)
-        child = subprocess.Popen(cmd)
+        cleanup()
+        base = [os.path.abspath(binary), "--protocol=anyconnect", "--useragent=AnyConnect",
+                "--no-external-auth", "--authgroup=Stanford", "--user=" + user]
+        tunnel = ["--reconnect-timeout=3600", "--script-tun",
+                  "--script=" + shlex.quote(str(HELPER)) + " -D 1"]
+        show("CONNECTING", 33, "SUNet " + user)
+        tty = termios.tcgetattr(0) if os.isatty(0) else None
         try:
-            for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
-                signal.signal(sig, lambda signo, frame: child.send_signal(signo))
-            return child.wait()
+            if foreground:
+                return supervise(base + tunnel + [GATEWAY])
+            options, login = authenticate(base)
         finally:
-            if SOCK.is_socket():
-                SOCK.unlink()
+            if foreground:
+                cleanup()
+            if tty is not None:
+                termios.tcsetattr(0, termios.TCSANOW, tty)
+        return background(base + tunnel + options, login)
 
 
 def main(args):
@@ -78,17 +296,19 @@ def main(args):
         option = "--check" if len(args) == 2 else "--update"
         os.execv(sys.executable, [sys.executable, "-I", str(HELPER.with_name("get.py")), option])
     private_dir()
-    if args == ["up"]:
-        return start()
+    if args in (["up"], ["up", "--foreground"]):
+        return start(len(args) == 2)
     if args == ["status"]:
-        ready = active()
-        print(socket.gethostname(), "private socket active" if ready else "not active")
-        return int(not ready)
-    sys.exit("Usage: labvpn up | status | update [--check] | --version")
+        return status()
+    if args == ["down"]:
+        return down()
+    sys.exit("Usage: labvpn up [--foreground] | down | status | update [--check] | --version")
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)
     except OSError as exc:
         sys.exit("labvpn: " + str(exc))

@@ -1,0 +1,142 @@
+"""Offline integration test in a disposable, network-disabled Linux container."""
+import os
+import pwd
+import socket
+import stat
+import subprocess as sp
+import sys
+import time
+from pathlib import Path
+
+assert Path('/.dockerenv').is_file() and os.getuid() == 0
+sp.run(['adduser', '-D', 'tester'], check=True)
+user = pwd.getpwnam('tester')
+uid = user.pw_uid
+home = Path(user.pw_dir)
+folder = Path('/tmp/labvpn-%d' % uid)
+sock = folder / 'ssh.sock'
+config = home / '.ssh/config'
+env = dict(os.environ, HOME=str(home), USER='tester', LOGNAME='tester', TERM='xterm',
+           PATH=str(home / '.local/bin') + ':/mock:' + os.environ['PATH'])
+
+
+def run(*args, check=True):
+    return sp.run(args, user=uid, group=user.pw_gid, extra_groups=[], env=env, cwd=home,
+                  stdin=sp.DEVNULL, stdout=sp.PIPE, text=True, check=check, timeout=12).stdout
+
+
+def wait_for(predicate):
+    for _ in range(100):
+        if predicate():
+            return
+        time.sleep(.1)
+    print(run('tmux','capture-pane','-pt','check:vpn',check=False))
+    raise AssertionError('timeout')
+
+
+def uses_vpn(host):
+    return 'labvpn _fd ' in run('ssh', '-G', '-T', host)
+
+
+# The test double owns the other end of the datagram socket, in place of a VPN gateway.
+Path('/mock').mkdir()
+fake = Path('/mock/openconnect')
+fake.write_text("""#!/usr/bin/env python3
+import sys, os, shlex, socket, subprocess, signal
+assert '--no-external-auth' in sys.argv and '--script-tun' in sys.argv
+assert '--authgroup=Stanford' in sys.argv and '--user=tester' in sys.argv
+assert '--reconnect-timeout=3600' in sys.argv
+argv = shlex.split(next(a[len('--script='):] for a in sys.argv if a.startswith('--script=')))
+left,right=socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+env=dict(os.environ,VPNFD=str(right.fileno()),INTERNAL_IP4_ADDRESS='192.0.2.2',
+         INTERNAL_IP4_MTU='1350', INTERNAL_IP4_DNS='192.0.2.1')
+p=subprocess.Popen(argv,env=env,pass_fds=[right.fileno()])
+right.close()
+signal.signal(signal.SIGINT,lambda *_:sys.exit(0))
+try:
+    with open(os.path.expanduser('~/targets'),'w',buffering=1) as log:
+        while True:
+            pkt=left.recv(4096)
+            if pkt[9]==6:
+                print(socket.inet_ntoa(pkt[16:20]),int.from_bytes(pkt[22:24],'big'),file=log)
+            elif pkt[9]==17 and b'example' in pkt:
+                print('dns',socket.inet_ntoa(pkt[16:20]),file=log)
+finally:
+    p.terminate()
+    p.wait()
+""")
+fake.chmod(0o755)
+original = 'Host testalias\n    HostName 192.0.2.20\n    Port 2222\n    User alice\n'
+run('mkdir','-m','700',str(config.parent))
+config.write_text(original)
+os.chown(config,uid,user.pw_gid)
+config.chmod(0o600)
+run('python3','/work/install.py')
+run('python3','/work/install.py')
+assert config.read_text().count('BEGIN labvpn') == 1
+assert not uses_vpn('testalias')
+run('tmux','new-session','-d','-s','check','-n','vpn','labvpn up; sleep 3')
+try:
+    wait_for(sock.is_socket)
+    assert stat.S_IMODE(folder.stat().st_mode)==0o700 and sock.stat().st_mode & 0o077==0
+    assert len(Path('/proc/net/tcp').read_text().strip().splitlines())==1
+    print('PASS: normal user, private Unix socket, no TCP listener')
+    assert uses_vpn('testalias') and uses_vpn('host.example.org')
+    for host in ('localhost','127.0.0.1','login.sherlock.stanford.edu','sh04-ln08','sh04-01n01'):
+        assert not uses_vpn(host),host
+    print('PASS: native ssh activated only while up, local and cluster paths unchanged')
+    probe='import socket; s=socket.socket(socket.AF_UNIX); s.connect("'+str(sock)+'"); print(s.recv(1))'
+    def other():
+        return sp.run([sys.executable,'-c',probe],capture_output=True,user=65534,group=65534,extra_groups=[],timeout=3)
+    assert b'Permission denied' in other().stderr
+    folder.chmod(0o711)
+    sock.chmod(0o777)
+    assert other().stdout.strip()==b"b''"
+    folder.chmod(0o700)
+    sock.chmod(0o700)
+    print('PASS: independent filesystem and peer UID checks')
+    for i,target in enumerate(('a@192.0.2.10','testalias','-p 2200 b@192.0.2.30','lab.example.org')):
+        run('tmux','new-window','-d','-t','check:','-n','ssh%d'%i,'ssh -T '+target+'; sleep 5')
+    wanted={'192.0.2.10 22','192.0.2.20 2222','192.0.2.30 2200','dns 192.0.2.1'}
+    wait_for(lambda: wanted.issubset((home/'targets').read_text().splitlines()))
+    print('PASS: four independent tmux windows, raw ssh, alias, custom port, VPN-side DNS')
+    run('tmux','send-keys','-t','check:vpn','C-c')
+    wait_for(lambda: not sock.exists())
+    assert not uses_vpn('testalias')
+    print('PASS: Ctrl-C returns ssh to original routing')
+finally:
+    run('tmux','kill-server',check=False)
+# Simulate a successful CONNECT, then ensure OpenSSH itself owns the connection.
+# Run the simulated helper as the same unprivileged user as ssh.
+probe = r'''
+import fcntl, os, socket, struct, subprocess as sp
+base='/tmp/labvpn-%d/'%os.getuid()
+def exactly(s,n):
+    data=s.recv(n,socket.MSG_WAITALL)
+    assert len(data)==n
+    return data
+with open(base+'lock','a') as lock, socket.socket(socket.AF_UNIX) as listener:
+    fcntl.flock(lock,fcntl.LOCK_EX)
+    listener.bind(base+'ssh.sock')
+    listener.listen()
+    listener.settimeout(6)
+    proc=sp.Popen(['ssh','-T','-p','2222','tester@lab.example.org'],stdin=sp.DEVNULL,stderr=sp.PIPE)
+    try:
+        with listener.accept()[0] as client:
+            client.settimeout(6)
+            assert exactly(client,3)==bytes([5,1,0])
+            client.sendall(bytes([5,0]))
+            assert exactly(client,5)==bytes([5,1,0,3,15])
+            assert exactly(client,17)==b'lab.example.org'+struct.pack('!H',2222)
+            client.sendall(bytes([5,0,0,1])+bytes(6))
+            assert client.recv(256).startswith(b'SSH-2.0-OpenSSH')
+    finally:
+        proc.terminate()
+        proc.wait()
+        os.unlink(base+'ssh.sock')
+'''
+run(sys.executable,'-c',probe)
+print('PASS: SSH client writes its banner through the negotiated socket')
+run('python3',str(home/'.local/opt/labvpn-v2/install.py'),'--remove')
+assert config.read_text()==original
+print('PASS: idempotent install, config restored')

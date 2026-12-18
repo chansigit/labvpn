@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""One foreground VPN, shared only by the current Linux UID on this node."""
+import array
+import fcntl
+import ipaddress
+import os
+import pwd
+import re
+import shlex
+import shutil
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+UID = os.getuid()
+ROOT = Path("/tmp/labvpn-%d" % UID)
+SOCK = ROOT / "ssh.sock"
+LOCK = ROOT / "lock"
+HELPER = Path(__file__).resolve().with_name("labvpn-unix")
+
+
+def private_dir():
+    os.umask(0o077)
+    ROOT.mkdir(mode=0o700, exist_ok=True)
+    info = ROOT.lstat()
+    if info.st_uid != UID or not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700:
+        sys.exit("Unsafe runtime directory: " + str(ROOT))
+
+
+def active():
+    if not SOCK.is_socket() or not LOCK.is_file():
+        return False
+    with LOCK.open("rb") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def start():
+    if not os.access(HELPER, os.X_OK) or not shutil.which("openconnect"):
+        sys.exit("Need openconnect in PATH and labvpn-unix alongside labvpn.")
+    user = os.getenv("SUNET_ID") or pwd.getpwuid(UID).pw_name
+    if not re.fullmatch(r"[a-zA-Z0-9._-]+", user):
+        sys.exit("Invalid SUNET_ID")
+    with LOCK.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("Already running on this node. Use ssh in another window.")
+        if SOCK.is_socket():
+            SOCK.unlink()
+        # The patched helper interprets -D as dynamic mode. It has no TCP listener.
+        cmd = ["openconnect", "--protocol=anyconnect", "--useragent=AnyConnect",
+               "--no-external-auth", "--authgroup=Stanford", "--user=" + user,
+               "--reconnect-timeout=3600", "--script-tun",
+               "--script=" + shlex.quote(str(HELPER)) + " -D 1", "su-vpn.stanford.edu"]
+        print("Node:", socket.gethostname(), "  SUNet:", user, "  Ctrl-C to stop.", flush=True)
+        child = subprocess.Popen(cmd)
+        try:
+            for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+                signal.signal(sig, lambda signo, frame: child.send_signal(signo))
+            return child.wait()
+        finally:
+            if SOCK.is_socket():
+                SOCK.unlink()
+
+
+def receive(conn, size):
+    data = bytearray()
+    while len(data) < size:
+        part = conn.recv(size - len(data))
+        if not part:
+            sys.exit("Private VPN socket closed during connection.")
+        data.extend(part)
+    return bytes(data)
+
+
+def request(host, port):
+    if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+        sys.exit("Invalid SSH port.")
+    try:
+        addr = b"\x01" + ipaddress.IPv4Address(host).packed
+    except ValueError:
+        name = host.rstrip(".")
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,252}", name) or any(
+                not 1 <= len(label) <= 63 for label in name.split(".")):
+            sys.exit("Use an IPv4 address or a DNS name.")
+        addr = b"\x03" + bytes([len(name)]) + name.encode("ascii")
+    return b"\x05\x01\x00" + addr + struct.pack("!H", int(port))
+
+
+def pass_socket(host, port):
+    payload = request(host, port)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+        stream.settimeout(30)
+        stream.connect(str(SOCK))
+        creds = stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+        if struct.unpack("iII", creds)[1] != UID:
+            sys.exit("Private proxy belongs to another user.")
+        stream.sendall(b"\x05\x01\x00")
+        if receive(stream, 2) != b"\x05\x00":
+            sys.exit("Invalid private proxy response.")
+        stream.sendall(payload)
+        if receive(stream, 10)[:4] != b"\x05\x00\x00\x01":
+            sys.exit("VPN could not reach %s:%s. Check DNS, port and access." % (host, port))
+        stream.settimeout(None)
+        with socket.socket(fileno=1) as out:
+            out.sendmsg([b"X"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [stream.fileno()]))])
+
+
+def main(args):
+    private_dir()
+    if args == ["up"]:
+        return start()
+    if args == ["status"] or args == ["_active"]:
+        ready = active()
+        if args == ["status"]:
+            print(socket.gethostname(), "private socket active" if ready else "not active")
+        return int(not ready)
+    if len(args) == 3 and args[0] == "_fd":
+        return pass_socket(args[1], args[2])
+    sys.exit("Usage: labvpn up | labvpn status. Once ready use native ssh [user@]host.")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except OSError as exc:
+        sys.exit("labvpn: " + str(exc))
